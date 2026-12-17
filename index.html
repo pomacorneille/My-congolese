@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<!--
+  BISO RDC : fichier unique (application + connexion Supabase + schéma SQL).
+  1. Supabase : créez un projet, ouvrez SQL Editor, collez le contenu du bloc <script id="schema-sql"> ci-dessous (ou du fichier supabase-biso-rdc.sql), cliquez Run.
+  2. Remplacez VOTRE-PROJET et VOTRE_CLE_ANON_PUBLIQUE dans BISO_CONFIG (Supabase > Settings > API). N’utilisez jamais la clé service_role.
+  3. Déposez ce fichier (renommé index.html) sur Vercel.
+  Tant que les clés ne sont pas renseignées, le site tourne en mode démonstration.
+-->
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>BISO RDC – Le réseau social des Congolais</title>
+<meta name="claude:search" content="BISO RDC est un réseau social réservé aux Congolais de la RDC et de la diaspora. On y publie, commente, rejoint des communautés par province, suit des débats, envoie des messages privés et reçoit des notifications. Interface responsive aux couleurs du drapeau congolais, dans l’esprit de Facebook ou LinkedIn.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>window.BISO_CONFIG={url:"https://VOTRE-PROJET.supabase.co",key:"VOTRE_CLE_ANON_PUBLIQUE"};</script>
+<script>
+/* Photos : renseignez des adresses https:// (ou des chemins comme images/accueil.jpg si vous ajoutez un dossier images à côté de ce fichier). Utilisez uniquement des photos dont vous détenez les droits. */
+window.BISO_IMAGES={hero:"",communities:{"Kinshasa":"","Kongo Central":"","Haut-Katanga":"","Nord-Kivu":"","Sud-Kivu":"","Kasaï":"","Belgique":"","France":"","Canada":"","États-Unis":""}};
+var IMG=window.BISO_IMAGES;
+function safe(u){return typeof u==="string"&&/^(https:\/\/|blob:|[\w\-.\/]+$)/.test(u)?u.replace(/['"()\s<>\\]/g,function(c){return escape(c)}):""}
+function avs(u,c){var s=u[5]&&safe(u[5])?";background-image:url('"+safe(u[5])+"');background-size:cover;background-position:center;color:transparent":"";return '<span class="av'+(c?" "+c:"")+'" style="--c:'+u[3]+s+'">'+u[1]+'</span>'}
+function cvs(n){var u=safe((IMG.communities||{})[n]);return u?' style="background-image:linear-gradient(rgba(0,0,0,.12),rgba(0,0,0,.12)),url(\''+u+'\');background-size:cover;background-position:center"':""}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script type="text/plain" id="schema-sql">
+-- BISO RDC : schéma Supabase (PostgreSQL)
+-- À coller dans Supabase > SQL Editor > New query, puis Run.
+
+-- 1. Tables ---------------------------------------------------------------
+create table profiles (
+  id uuid primary key references auth.users on delete cascade,
+  full_name text not null,
+  province text not null,
+  bio text not null default '',
+  avatar_url text,
+  cover_url text,
+  verified boolean not null default false,
+  role text not null default 'member' check (role in ('member','moderator','admin')),
+  created_at timestamptz not null default now()
+);
+
+create table communities (
+  id serial primary key,
+  name text unique not null,
+  kind text not null check (kind in ('province','diaspora'))
+);
+
+create table community_members (
+  community_id int references communities on delete cascade,
+  user_id uuid references profiles on delete cascade,
+  primary key (community_id, user_id)
+);
+
+create table posts (
+  id bigserial primary key,
+  author_id uuid not null references profiles on delete cascade,
+  community_id int references communities,
+  category text not null check (category in ('Actualités','Culture','Opportunités','Diaspora')),
+  body text not null default '' check (char_length(body) <= 2000),
+  media_path text,
+  media_type text check (media_type in ('image','video')),
+  status text not null default 'published' check (status in ('published','hidden')),
+  created_at timestamptz not null default now(),
+  check (body <> '' or media_path is not null)
+);
+create index posts_recent on posts (created_at desc);
+
+create table comments (
+  id bigserial primary key,
+  post_id bigint not null references posts on delete cascade,
+  author_id uuid not null references profiles on delete cascade,
+  body text not null check (char_length(body) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+
+create table likes (
+  post_id bigint references posts on delete cascade,
+  user_id uuid references profiles on delete cascade,
+  primary key (post_id, user_id)
+);
+
+create table follows (
+  follower_id uuid references profiles on delete cascade,
+  followed_id uuid references profiles on delete cascade,
+  primary key (follower_id, followed_id),
+  check (follower_id <> followed_id)
+);
+
+create table messages (
+  id bigserial primary key,
+  sender_id uuid not null references profiles on delete cascade,
+  receiver_id uuid not null references profiles on delete cascade,
+  body text not null check (char_length(body) between 1 and 2000),
+  read_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table notifications (
+  id bigserial primary key,
+  user_id uuid not null references profiles on delete cascade,
+  actor_id uuid references profiles on delete cascade,
+  kind text not null check (kind in ('like','comment','follow','message')),
+  post_id bigint references posts on delete cascade,
+  is_read boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create table reports (
+  id bigserial primary key,
+  post_id bigint not null references posts on delete cascade,
+  reporter_id uuid not null references profiles on delete cascade,
+  reason text not null default '',
+  status text not null default 'open' check (status in ('open','closed')),
+  created_at timestamptz not null default now(),
+  unique (post_id, reporter_id)
+);
+
+-- 2. Création automatique du profil à l'inscription -----------------------
+create function handle_new_user() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into profiles (id, full_name, province)
+  values (new.id,
+          coalesce(new.raw_user_meta_data->>'full_name', 'Membre'),
+          coalesce(new.raw_user_meta_data->>'province', 'Kinshasa'));
+  return new;
+end $$;
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function handle_new_user();
+
+-- 3. Sécurité (Row Level Security) ----------------------------------------
+alter table profiles enable row level security;
+alter table communities enable row level security;
+alter table community_members enable row level security;
+alter table posts enable row level security;
+alter table comments enable row level security;
+alter table likes enable row level security;
+alter table follows enable row level security;
+alter table messages enable row level security;
+alter table notifications enable row level security;
+alter table reports enable row level security;
+
+create function is_moderator() returns boolean
+language sql security definer set search_path = public as $$
+  select exists (select 1 from profiles where id = auth.uid() and role in ('moderator','admin'))
+$$;
+
+create policy "profils visibles" on profiles for select to authenticated using (true);
+create policy "modifier son profil" on profiles for update to authenticated
+  using (id = auth.uid())
+  with check (id = auth.uid()
+    and role = (select p.role from profiles p where p.id = auth.uid())
+    and verified = (select p.verified from profiles p where p.id = auth.uid()));
+
+create policy "communautés visibles" on communities for select to authenticated using (true);
+create policy "membres visibles" on community_members for select to authenticated using (true);
+create policy "rejoindre" on community_members for insert to authenticated with check (user_id = auth.uid());
+create policy "quitter" on community_members for delete to authenticated using (user_id = auth.uid());
+
+create policy "lire les publications" on posts for select to authenticated
+  using (status = 'published' or author_id = auth.uid() or is_moderator());
+create policy "publier" on posts for insert to authenticated with check (author_id = auth.uid());
+create policy "modération : masquer une publication" on posts for update to authenticated
+  using (is_moderator());
+create policy "supprimer sa publication" on posts for delete to authenticated
+  using (author_id = auth.uid() or is_moderator());
+
+create policy "lire les commentaires" on comments for select to authenticated using (true);
+create policy "commenter" on comments for insert to authenticated with check (author_id = auth.uid());
+create policy "supprimer son commentaire" on comments for delete to authenticated
+  using (author_id = auth.uid() or is_moderator());
+
+create policy "lire les j'aime" on likes for select to authenticated using (true);
+create policy "aimer" on likes for insert to authenticated with check (user_id = auth.uid());
+create policy "ne plus aimer" on likes for delete to authenticated using (user_id = auth.uid());
+
+create policy "lire les abonnements" on follows for select to authenticated using (true);
+create policy "suivre" on follows for insert to authenticated with check (follower_id = auth.uid());
+create policy "ne plus suivre" on follows for delete to authenticated using (follower_id = auth.uid());
+
+create policy "lire ses messages" on messages for select to authenticated
+  using (sender_id = auth.uid() or receiver_id = auth.uid());
+create policy "envoyer un message" on messages for insert to authenticated with check (sender_id = auth.uid());
+create policy "marquer comme lu" on messages for update to authenticated using (receiver_id = auth.uid());
+
+create policy "lire ses notifications" on notifications for select to authenticated using (user_id = auth.uid());
+create policy "marquer notification lue" on notifications for update to authenticated using (user_id = auth.uid());
+
+create policy "signaler" on reports for insert to authenticated with check (reporter_id = auth.uid());
+create policy "modération : lire" on reports for select to authenticated using (is_moderator());
+create policy "modération : traiter" on reports for update to authenticated using (is_moderator());
+
+-- 4. Stockage des photos et vidéos ----------------------------------------
+-- Chaque membre écrit uniquement dans son dossier : media/<id_utilisateur>/fichier
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('media', 'media', true, 52428800,
+        array['image/jpeg','image/png','image/webp','video/mp4','video/webm']);
+
+create policy "envoyer ses médias" on storage.objects for insert to authenticated
+  with check (bucket_id = 'media' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "supprimer ses médias" on storage.objects for delete to authenticated
+  using (bucket_id = 'media' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "lire les médias" on storage.objects for select using (bucket_id = 'media');
+
+-- 5. Données de départ ----------------------------------------------------
+insert into communities (name, kind) values
+  ('Kinshasa','province'),('Kongo Central','province'),('Haut-Katanga','province'),
+  ('Nord-Kivu','province'),('Sud-Kivu','province'),('Kasaï','province'),
+  ('Belgique','diaspora'),('France','diaspora'),('Canada','diaspora'),('États-Unis','diaspora');
+
+-- 6. Notifications automatiques (j'aime, commentaires, abonnements, messages) --
+create function notify_event() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare dest uuid; actor uuid; k text; pid bigint;
+begin
+  if tg_table_name = 'likes' then
+    select author_id into dest from posts where id = new.post_id; actor := new.user_id; k := 'like'; pid := new.post_id;
+  elsif tg_table_name = 'comments' then
+    select author_id into dest from posts where id = new.post_id; actor := new.author_id; k := 'comment'; pid := new.post_id;
+  elsif tg_table_name = 'follows' then
+    dest := new.followed_id; actor := new.follower_id; k := 'follow';
+  else
+    dest := new.receiver_id; actor := new.sender_id; k := 'message';
+  end if;
+  if dest is not null and dest <> actor then
+    insert into notifications (user_id, actor_id, kind, post_id) values (dest, actor, k, pid);
+  end if;
+  return new;
+end $$;
+create trigger n_likes after insert on likes for each row execute function notify_event();
+create trigger n_comments after insert on comments for each row execute function notify_event();
+create trigger n_follows after insert on follows for each row execute function notify_event();
+create trigger n_messages after insert on messages for each row execute function notify_event();
+
+-- 7. Notifications en temps réel (son et alerte instantanés dans l'application)
+alter publication supabase_realtime add table notifications;
+</script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
+<style>
+:root{--bg:#f2f5fa;--card:#fff;--ink:#0b1a33;--mut:#5a6a82;--line:#e2e8f1;--blue:#0a63d1;--sky:#2e9bff;--yel:#f5c400;--red:#d0132a;--soft:#e6effb;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0a1120;--card:#121b2e;--ink:#e9eff9;--mut:#93a3bb;--line:#23304a;--soft:#162c52;--blue:#4a9bff;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0a1120;--card:#121b2e;--ink:#e9eff9;--mut:#93a3bb;--line:#23304a;--soft:#162c52;--blue:#4a9bff;color-scheme:dark}
+*,*::before,*::after{box-sizing:inherit}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Plus Jakarta Sans","Segoe UI",system-ui,sans-serif}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);background:var(--card);z-index:50}
+a{color:var(--blue)}
+button{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--yel);outline-offset:2px}
+.mk{width:36px;height:36px;border-radius:11px;flex:none;position:relative;background:linear-gradient(135deg,var(--sky) 0 36%,var(--yel) 36% 43%,var(--red) 43% 57%,var(--yel) 57% 64%,var(--sky) 64%)}
+.mk::before{content:"★";position:absolute;left:5px;top:1px;color:var(--yel);font-size:13px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:20px;letter-spacing:-.02em;color:var(--ink);text-decoration:none}
+.brand b{color:var(--blue)}
+.ic{display:block}
+/* header */
+#top{position:sticky;top:env(safe-area-inset-top,0px);z-index:40;background:var(--card);border-bottom:1px solid var(--line)}
+#top .in{max-width:1240px;margin:0 auto;padding:10px 20px;display:grid;grid-template-columns:240px minmax(0,1fr) auto;gap:24px;align-items:center}
+.sr{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:99px;padding:0 14px;max-width:640px;color:var(--mut)}
+.sr input{flex:1;min-width:0;border:0;background:none;color:var(--ink);font:inherit;padding:10px 0;outline:0}
+.sr:focus-within{border-color:var(--blue)}
+.tr{display:flex;gap:8px;align-items:center}
+.ib{position:relative;width:40px;height:40px;border-radius:50%;border:0;background:var(--bg);display:grid;place-items:center;cursor:pointer;text-decoration:none;color:var(--ink)}
+.ib .d{position:absolute;top:8px;right:9px;width:9px;height:9px;border-radius:50%;background:var(--red);border:2px solid var(--card)}
+.av{width:40px;height:40px;border-radius:50%;flex:none;display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px;text-decoration:none;background:var(--c,#0a63d1)}
+.av.l{width:88px;height:88px;font-size:30px;border:4px solid var(--card)}
+/* shell */
+.shell{max-width:1240px;margin:0 auto;padding:20px;display:grid;grid-template-columns:240px minmax(0,640px) 320px;gap:24px;justify-content:center}
+.side{position:sticky;top:calc(76px + env(safe-area-inset-top,0px));align-self:start;display:flex;flex-direction:column;gap:4px}
+.side a{display:flex;align-items:center;gap:14px;padding:11px 14px;border-radius:14px;color:var(--ink);text-decoration:none;font-weight:600}
+.side a:hover{background:var(--soft)}
+.side a.on{background:var(--soft);color:var(--blue)}
+.side .bd{margin-left:auto;background:var(--red);color:#fff;border-radius:99px;font-size:11px;padding:0 7px;font-weight:700}
+.side .pub{margin-top:12px;justify-content:center}
+.rail{position:sticky;top:calc(76px + env(safe-area-inset-top,0px));align-self:start;display:flex;flex-direction:column;gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px}
+.card+.card{margin-top:14px}
+.rail .card+.card{margin-top:0}
+h1,h2,h3{margin:0;letter-spacing:-.02em}
+h2{font-size:22px}h3{font-size:16px}
+.mut{color:var(--mut);font-size:13px}
+.btn{border:0;background:var(--blue);color:#fff;font-weight:700;padding:10px 20px;border-radius:99px;cursor:pointer;text-decoration:none;display:inline-flex;justify-content:center;align-items:center}
+.btn.alt{background:var(--soft);color:var(--blue)}
+.btn.sm{padding:6px 14px;font-size:13px}
+.btn.w{width:100%}
+.row{display:flex;gap:12px;align-items:center}
+.grow{flex:1;min-width:0}
+/* feed */
+.cmp textarea{width:100%;border:0;background:var(--bg);color:var(--ink);border-radius:14px;padding:12px 14px;font:inherit;resize:none;min-height:60px}
+.cmp .bar{display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap}
+select,.f{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:12px;padding:10px 12px;font:inherit;width:100%}
+select.s{width:auto;padding:7px 10px;font-size:13px}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:14px 0 2px;scrollbar-width:none}
+.chip{flex:none;border:1px solid var(--line);background:var(--card);padding:6px 15px;border-radius:99px;cursor:pointer;font-size:14px;font-weight:600}
+.chip.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.vf{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;background:var(--blue);color:#fff;font-size:10px;vertical-align:1px;margin-left:4px}
+.tag{display:inline-block;background:var(--soft);color:var(--blue);border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700}
+.post p{margin:12px 0;white-space:pre-wrap}
+.acts{display:flex;border-top:1px solid var(--line);padding-top:6px;gap:4px}
+.acts button{flex:1;display:flex;align-items:center;justify-content:center;gap:7px;border:0;background:none;color:var(--mut);font-weight:600;font-size:14px;padding:8px;border-radius:10px;cursor:pointer}
+.acts button:hover{background:var(--bg)}
+.acts button.on{color:var(--red)}
+.acts button.sv.on{color:var(--blue)}
+.cm{margin-top:8px;border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:8px}
+.cm .c{background:var(--bg);border-radius:14px;padding:8px 12px}
+.cm .row .f{border-radius:99px}
+/* lists */
+.li{display:flex;gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
+.li:last-child{border:0;padding-bottom:0}
+.li:first-child{padding-top:0}
+.li.un{background:linear-gradient(90deg,var(--soft),transparent);border-radius:12px;padding-left:8px}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;margin-top:16px}
+.pv{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.pv .cv{height:70px;background:linear-gradient(135deg,var(--c),var(--sky))}
+.pv .bd{padding:0 14px 14px;margin-top:-22px}
+.pv .em{width:46px;height:46px;border-radius:14px;background:var(--card);display:grid;place-items:center;font-size:24px;border:3px solid var(--card)}
+/* messages */
+.msg{display:grid;grid-template-columns:300px minmax(0,1fr);gap:0;padding:0;overflow:hidden;min-height:480px}
+.msg>div{padding:14px}
+.msg .lst{border-right:1px solid var(--line)}
+.chat{display:flex;flex-direction:column;gap:8px;height:340px;overflow-y:auto;padding:4px 0}
+.b{max-width:78%;padding:9px 14px;border-radius:18px;background:var(--bg)}
+.b.me{align-self:flex-end;background:var(--blue);color:#fff}
+.cv2{display:flex;flex-direction:column;gap:12px}
+.cover{height:130px;border-radius:16px 16px 0 0;background:linear-gradient(135deg,var(--sky) 0 36%,var(--yel) 36% 41%,var(--red) 41% 53%,var(--yel) 53% 58%,var(--sky) 58%)}
+.stats{display:flex;gap:28px;margin-top:14px}
+.stats b{display:block;font-size:19px}
+.md{display:block;margin:12px -16px;width:calc(100% + 32px);max-width:none;max-height:520px;object-fit:contain;background:#000}.pvw{position:relative;margin-top:10px}.pvw img,.pvw video{display:block;width:100%;max-height:280px;object-fit:cover;border-radius:14px}.pvw button{position:absolute;top:8px;right:8px}
+.ib .d{width:auto;min-width:17px;height:17px;border-radius:99px;color:#fff;font-size:10px;font-weight:700;line-height:13px;text-align:center;top:2px;right:0;padding:0 4px;font-style:normal}
+.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:99px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:60}
+.toast.on{opacity:1}
+.view{display:none}.view.on{display:block}
+/* auth */
+#auth{display:none;min-height:100vh;grid-template-columns:1.1fr 1fr}
+#auth.on{display:grid}
+.pn{position:relative;overflow:hidden;color:#fff;padding:48px;display:flex;flex-direction:column;justify-content:space-between;background:linear-gradient(160deg,#06306b,var(--blue) 60%,var(--sky))}
+.pn::before{content:"";position:absolute;width:140%;height:90px;left:-20%;top:46%;transform:rotate(-28deg);background:linear-gradient(var(--yel) 0 14%,var(--red) 14% 86%,var(--yel) 86%);opacity:.9}
+.pn>*{position:relative}
+.pn h1{font-size:clamp(30px,4vw,48px);line-height:1.08;max-width:12em}
+.pn .brand{color:#fff}.pn .brand b{color:var(--yel)}
+.fm{display:flex;align-items:center;justify-content:center;padding:32px}
+.fm .box{width:100%;max-width:400px}
+.fm label{display:block;font-weight:600;font-size:14px;margin:14px 0 5px}
+.ap{display:none}.ap.on{display:block}
+.err{color:var(--red);font-size:13px;min-height:18px;margin:8px 0}
+@media (max-width:1100px){
+ #top .in{grid-template-columns:auto minmax(0,1fr) auto;gap:14px}
+ .shell{grid-template-columns:76px minmax(0,1fr)}
+ .rail{display:none}
+ .side a{justify-content:center;padding:12px}.side a span{display:none}.side .bd{position:absolute;margin:-18px -26px 0 0}
+ .side .pub{display:none}
+}
+@media (max-width:720px){
+ #top .in{padding:8px 14px}
+ .brand span{display:none}
+ .shell{grid-template-columns:minmax(0,1fr);padding:12px 12px 84px}
+ .side{position:fixed;top:auto;bottom:0;left:0;right:0;z-index:40;flex-direction:row;justify-content:space-around;background:var(--card);border-top:1px solid var(--line);padding:4px 6px calc(4px + env(safe-area-inset-bottom,0px));gap:0}
+ .side a{flex:1;padding:8px 0;position:relative}
+ .side a:nth-child(6){display:none}
+ .msg{grid-template-columns:1fr}
+ .msg .lst{border:0}.msg.chatting .lst{display:none}.msg:not(.chatting) .cv2{display:none}
+ #auth.on{grid-template-columns:1fr}.pn{padding:28px;min-height:300px}.fm{padding:24px 18px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<section id="auth">
+ <div class="pn"><a class="brand" href="#accueil"><i class="mk"></i><span>BISO <b>RDC</b></span></a>
+  <div><h1>Un peuple, plusieurs voix, une seule communauté.</h1><p style="max-width:30em;font-size:17px;margin-top:16px">Le réseau social des Congolais de toutes les provinces et de la diaspora. Échangez, débattez, entreprenez et retrouvez les vôtres.</p></div>
+  <div class="mut" style="color:#dce9ff">Réservé aux Congolais de la RDC et de la diaspora.</div></div>
+ <div class="fm"><div class="box">
+  <div class="ap" id="accueil"><h2>Mbote ! Bienvenue.</h2><p class="mut" style="margin:6px 0 20px">Rejoignez plus de 40 000 Congolais déjà connectés.</p>
+   <a class="btn w" href="#inscription">Créer mon compte</a><p class="mut" style="text-align:center;margin:14px 0">ou</p><a class="btn alt w" href="#connexion">Me connecter</a></div>
+  <div class="ap" id="inscription"><h2>Créer mon compte</h2><p class="mut">Gratuit, en moins d’une minute.</p>
+   <label for="i1">Nom complet</label><input class="f" id="i1" autocomplete="name">
+   <label for="i2">Adresse e-mail</label><input class="f" id="i2" type="email" autocomplete="email">
+   <label for="i3">Je vis à</label><select id="i3"></select>
+   <label for="i4">Mot de passe (6 caractères minimum)</label><input class="f" id="i4" type="password" autocomplete="new-password">
+   <label class="row" style="font-weight:400;font-size:13px;gap:8px"><input type="checkbox" id="i5"> Je m’engage à respecter la charte de la communauté : respect, pas de haine, pas de fausses informations.</label>
+   <div class="err" id="e1" role="alert"></div><button class="btn w" id="go1">Créer mon compte</button>
+   <p class="mut" style="text-align:center;margin-top:14px">Déjà membre ? <a href="#connexion">Se connecter</a></p></div>
+  <div class="ap" id="connexion"><h2>Se connecter</h2><p class="mut">Content de vous revoir.</p>
+   <label for="c1">Adresse e-mail</label><input class="f" id="c1" type="email" autocomplete="email">
+   <label for="c2">Mot de passe</label><input class="f" id="c2" type="password" autocomplete="current-password">
+   <div class="err" id="e2" role="alert"></div><button class="btn w" id="go2">Se connecter</button>
+   <p class="mut" style="text-align:center;margin-top:14px">Nouveau ici ? <a href="#inscription">Créer un compte</a></p></div>
+ </div></div>
+</section>
+
+<div id="appw">
+<header id="top"><div class="in">
+ <a class="brand" href="#actualites"><i class="mk"></i><span>BISO <b>RDC</b></span></a>
+ <label class="sr"><span id="si"></span><input id="q" type="search" placeholder="Rechercher des publications, des personnes…" aria-label="Rechercher"></label>
+ <div class="tr"><a class="ib" href="#notifications" aria-label="Notifications"><span id="bi"></span><i class="d" id="nd"></i></a><a class="av" href="#profil" aria-label="Mon profil" style="--c:#b8683f">CP</a></div>
+</div></header>
+<div class="shell">
+ <nav class="side" aria-label="Navigation principale" id="sd"></nav>
+ <main>
+  <section class="view" id="actualites">
+   <div class="card cmp"><div class="row" style="align-items:flex-start"><span class="av" style="--c:#b8683f">CP</span><textarea id="np" placeholder="Mbote Corneille ! Partagez une idée, une actualité, une opportunité…" aria-label="Nouvelle publication"></textarea></div>
+   <div id="pvw"></div><div class="bar"><div class="row"><button class="btn alt sm" id="ph">Photo / Vidéo</button><input type="file" id="fi" accept="image/*,video/*" hidden><select class="s" id="nc" aria-label="Catégorie"><option>Actualités</option><option>Culture</option><option>Opportunités</option><option>Diaspora</option></select></div><button class="btn" id="pub">Publier</button></div></div>
+   <div class="chips" id="fc"></div><div id="feed"></div>
+  </section>
+  <section class="view" id="discussions"><h2>Discussions publiques</h2><p class="mut">Débattez des sujets qui comptent pour le pays.</p><div class="chips" id="dc"></div><div id="dl"></div></section>
+  <section class="view" id="communautes"><h2>Communautés</h2><p class="mut">Retrouvez les vôtres par province, ville ou pays de la diaspora.</p><div class="grid" id="cl"></div></section>
+  <section class="view" id="messages"><h2 style="margin-bottom:14px">Messages</h2><div class="card msg" id="mg"><div class="lst" id="ml"></div><div class="cv2"><div class="row"><button class="ib" id="bk" aria-label="Retour"></button><b id="mn"></b></div><div class="chat" id="ch"></div><div class="row"><input class="f" id="mi" placeholder="Écrire un message" aria-label="Message" style="border-radius:99px"><button class="btn" id="ms">Envoyer</button></div></div></div></section>
+  <section class="view" id="profil"><div class="card" style="padding:0"><div class="cover"></div><div style="padding:0 20px 20px"><span class="av l" style="--c:#b8683f;margin-top:-44px">CP</span>
+   <div class="row" style="margin-top:10px;justify-content:space-between"><div><h2>Corneille Poma</h2><span class="mut">Créateur digital · Kinshasa, RDC</span></div><button class="btn alt sm" id="th">Thème clair / sombre</button></div>
+   <p style="margin:12px 0 0">Développeur web, vidéaste et graphiste. Je construis des outils numériques pour la RDC.</p>
+   <div class="stats"><div><b id="fr">128</b><span class="mut">Abonnés</span></div><div><b id="fg">86</b><span class="mut">Abonnements</span></div><div><b id="pc">0</b><span class="mut">Publications</span></div></div>
+   <div class="row" style="margin-top:16px;flex-wrap:wrap;gap:8px"><button class="btn alt sm" id="bp">Changer la photo</button><button class="btn alt sm" id="bc">Changer la couverture</button><a class="btn alt sm" href="#accueil">Se déconnecter</a><input type="file" id="pf" accept="image/*" hidden><input type="file" id="cf" accept="image/*" hidden></div></div></div></section>
+  <section class="view" id="notifications"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><h2>Notifications</h2><div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn alt sm" id="snd"></button><button class="btn alt sm" id="al">Alertes du navigateur</button><button class="btn alt sm" id="mr">Tout marquer comme lu</button></div></div><div class="card" style="margin-top:14px" id="nl"></div></section>
+ </main>
+ <aside class="rail" id="rl"></aside>
+</div></div>
+<div class="toast" id="ts" role="status"></div>
+<script>
+var I={home:"M3 11l9-8 9 8v10h-6v-6H9v6H3z",chat:"M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z",users:"M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M22 20v-2a4 4 0 0 0-3-3.9M16 3.1a3.5 3.5 0 0 1 0 6.8",mail:"M3 5h18v14H3zM3 6l9 7 9-7",user:"M20 21a8 8 0 0 0-16 0M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8",bell:"M6 9a6 6 0 0 1 12 0c0 6 2 7 2 8H4c0-1 2-2 2-8M10 21h4",search:"M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14M21 21l-5-5",heart:"M12 21s-8-5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 6-8 11-8 11z",share:"M4 12v7h16v-7M12 16V3M7 8l5-5 5 5",flag:"M5 21V4M5 4h11l-2 4 2 4H5",save:"M6 3h12v18l-6-4-6 4z",back:"M15 5l-7 7 7 7"};
+function ic(n,s){return '<svg class="ic" viewBox="0 0 24 24" width="'+(s||22)+'" height="'+(s||22)+'" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+I[n]+'"/></svg>'}
+var P=[["Jean-Marc Ilunga","JM","Kinshasa","#0a63d1",1],["Aline Kabeya","AK","Lubumbashi","#c4531c",0],["Patrick Mutombo","PM","Bruxelles","#6b3fa0",1],["Grâce Mbuyi","GM","Goma","#0f8a5f",0],["Dieudonné Kasongo","DK","Paris","#b3263e",0],["Sarah Lukusa","SL","Montréal","#177e9c",1]];
+var posts=[
+{u:0,c:"Actualités",t:"La RDC regorge de talents, d’idées et d’initiatives extraordinaires. Et si nous utilisions le numérique pour les faire connaître au monde ?",d:"il y a 18 min",l:124,m:[["Aline Kabeya","Totalement d’accord. Il faut commencer par se connecter entre nous."]]},
+{u:1,c:"Culture",t:"Le marché de ce matin à Lubumbashi était magnifique. Rien ne vaut les produits de chez nous 🌽🥭",d:"il y a 1 h",l:58,m:[]},
+{u:2,c:"Diaspora",t:"Depuis Bruxelles, je cherche des jeunes développeurs congolais pour un programme de mentorat gratuit. Commentez ou écrivez-moi !",d:"il y a 3 h",l:241,m:[["Grâce Mbuyi","Je suis intéressée, je vous écris."],["Sarah Lukusa","Super initiative, merci Patrick."]]},
+{u:3,c:"Opportunités",t:"Goma recrute : 5 postes en agronomie et logistique, candidatures ouvertes jusqu’à la fin du mois.",d:"il y a 5 h",l:87,m:[]},
+{u:4,c:"Culture",t:"La rumba congolaise au patrimoine mondial de l’UNESCO : une fierté pour tout un peuple. Quelle est votre chanson préférée ?",d:"hier",l:512,m:[]}];
+var cats=["Pour vous","Actualités","Culture","Opportunités","Diaspora"],cat="Pour vous",liked={},saved={},open={};
+var disc=[["Comment réussir dans le numérique depuis Kinshasa ?","Opportunités",34,"Commencez par un projet réel et visible, puis publiez-le."],["Les langues nationales à l’école : votre avis ?","Actualités",58,"Le lingala, le swahili, le kikongo et le tshiluba méritent leur place."],["Diaspora : comment investir au pays en sécurité ?","Diaspora",46,"Passez par des partenaires locaux vérifiés."],["Le meilleur de la rumba congolaise","Culture",81,"Franco, Tabu Ley, Papa Wemba : impossible de choisir."]];
+var dc="Pour vous",dopen={};
+var prov=[["Kinshasa","🌆","#0a63d1",12400],["Kongo Central","🌊","#177e9c",3100],["Haut-Katanga","⛏️","#c4531c",5200],["Nord-Kivu","🌋","#b3263e",2900],["Sud-Kivu","🏞️","#0f8a5f",2300],["Kasaï","🌾","#8a6d0f",1800],["Belgique","🇧🇪","#6b3fa0",4800],["France","🇫🇷","#0a63d1",3900],["Canada","🇨🇦","#b3263e",2700],["États-Unis","🇺🇸","#177e9c",2100]],joined={"Kinshasa":1};
+var cv={"Aline Kabeya":["Mbote ! Tu as vu le projet BISO ?","Oui, il est très prometteur."],"Patrick Mutombo":["Salut Corneille, tu es disponible cette semaine ?"],"Jean-Marc Ilunga":["Merci pour ton partage !"]},cur=null;
+var nt=[["Jean-Marc Ilunga a aimé votre publication","il y a 5 min",1],["Aline Kabeya vous a envoyé un message","il y a 20 min",1],["3 nouvelles publications dans Kinshasa","il y a 1 h",0],["Patrick Mutombo vous suit maintenant","hier",0]];
+var fol={};
+function $(s){return document.querySelector(s)}
+function esc(s){var d=document.createElement("div");d.textContent=s;return d.innerHTML}
+function toast(m){var t=$("#ts");t.textContent=m;t.className="toast on";setTimeout(function(){t.className="toast"},2000)}
+function av(i,x){return avs(P[i])}
+function chips(el,list,cur,k){el.innerHTML=list.map(function(c){return '<button class="chip'+(c===cur?" on":"")+'" data-'+k+'="'+c+'">'+c+'</button>'}).join("")}
+function ME(){return ["Corneille Poma","CP","Kinshasa","#b8683f",0,window.MYA]}
+function SUG(){return [3,4,5]}
+function feed(){var q=$("#q").value.toLowerCase(),h="";posts.forEach(function(p,j){if(cat!=="Pour vous"&&p.c!==cat)return;var u=p.u<0?ME():P[p.u];if(q&&(p.t+u[0]).toLowerCase().indexOf(q)<0)return;
+ h+='<article class="card post"><div class="row">'+avs(u)+'<div class="grow"><b>'+esc(u[0])+'</b>'+(u[4]?'<span class="vf" title="Profil vérifié">✓</span>':'')+'<div class="mut">'+esc(u[2])+' · '+p.d+'</div></div><span class="tag">'+p.c+'</span></div>'+(p.t?'<p>'+esc(p.t)+'</p>':'')+(p.md?mediaHtml(p.md):'')+
+ '<div class="acts"><button data-l="'+j+'" class="'+(liked[j]?"on":"")+'" aria-pressed="'+!!liked[j]+'">'+ic("heart",19)+(p.l+(liked[j]?1:0))+'</button><button data-c="'+j+'">'+ic("chat",19)+p.m.length+'</button><button data-s="'+j+'" aria-label="Partager">'+ic("share",19)+'</button><button class="sv'+(saved[j]?" on":"")+'" data-v="'+j+'" aria-label="Enregistrer">'+ic("save",19)+'</button><button data-f="'+j+'" aria-label="Signaler">'+ic("flag",19)+'</button></div>'+
+ (open[j]?'<div class="cm">'+p.m.map(function(m){return '<div class="c"><b>'+esc(m[0])+'</b><br>'+esc(m[1])+'</div>'}).join("")+'<div class="row"><input class="f" id="ci'+j+'" placeholder="Votre commentaire" aria-label="Commentaire"><button class="btn sm" data-a="'+j+'">Envoyer</button></div></div>':'')+'</article>'});
+ $("#feed").innerHTML=h||'<div class="card mut">Aucune publication pour le moment. Soyez le premier à partager !</div>';$("#pc").textContent=posts.filter(function(p){return p.u<0}).length;chips($("#fc"),cats,cat,"k")}
+function discs(){chips($("#dc"),cats,dc,"t");$("#dl").innerHTML=disc.filter(function(d){return dc==="Pour vous"||d[1]===dc}).map(function(d,k){var j=disc.indexOf(d);return '<div class="card" style="margin-top:14px"><div class="row"><div class="grow"><span class="tag">'+d[1]+'</span><h3 style="margin-top:8px">'+esc(d[0])+'</h3><div class="mut">'+d[2]+' réponses</div></div><button class="btn alt sm" data-d="'+j+'">'+(dopen[j]?"Réduire":"Participer")+'</button></div>'+(dopen[j]?'<div class="cm"><div class="c"><b>Une voix de la communauté</b><br>'+esc(d[3])+'</div><div class="row"><input class="f" placeholder="Votre avis" aria-label="Votre avis"><button class="btn sm" data-r="1">Répondre</button></div></div>':'')+'</div>'}).join("")}
+function comms(){$("#cl").innerHTML=prov.map(function(p){var j=joined[p[0]];return '<div class="pv" style="--c:'+p[2]+'"><div class="cv"'+cvs(p[0])+'></div><div class="bd"><div class="em">'+p[1]+'</div><h3 style="margin-top:8px">'+p[0]+'</h3><div class="mut" style="margin-bottom:10px">'+p[3].toLocaleString("fr-FR")+' membres</div><button class="btn'+(j?" alt":"")+' sm w" data-j="'+p[0]+'">'+(j?"Membre ✓":"Rejoindre")+'</button></div></div>'}).join("")}
+function msgs(){$("#ml").innerHTML=Object.keys(cv).map(function(n){var m=cv[n],l=m[m.length-1]||"Nouvelle conversation",i=P.findIndex(function(x){return x[0]===n});return '<div class="li" data-m="'+n+'" tabindex="0" role="button" style="cursor:pointer">'+av(i)+'<div class="grow"><b>'+n+'</b><div class="mut ell">'+esc(l.me||l)+'</div></div></div>'}).join("")}
+function chat(){$("#mn").textContent=cur;$("#ch").innerHTML=cv[cur].map(function(m){return '<div class="b'+(m.me?" me":"")+'">'+esc(m.me||m)+'</div>'}).join("");$("#ch").scrollTop=1e5}
+function notifs(){$("#nl").innerHTML=nt.map(function(n){return '<div class="li'+(n[2]?" un":"")+'"><span class="av" style="--c:#0a63d1">'+ic("bell",18)+'</span><div class="grow">'+esc(n[0])+'<div class="mut">'+n[1]+'</div></div></div>'}).join("");$("#nd").style.display=nt.some(function(n){return n[2]})?"":"none"}
+function rail(){$("#rl").innerHTML='<div class="card"><h3>Tendances au pays</h3>'+[["#RumbaCongolaise","2,4 k publications"],["#Kinshasa","1,8 k publications"],["#DiasporaConnectée","960 publications"],["#StartupRDC","740 publications"]].map(function(t){return '<div class="li"><div class="grow"><b>'+t[0]+'</b><div class="mut">'+t[1]+'</div></div></div>'}).join("")+'</div><div class="card"><h3>Personnes à suivre</h3>'+SUG().map(function(i){return '<div class="li">'+av(i)+'<div class="grow"><b class="ell" style="display:block">'+P[i][0]+'</b><div class="mut">'+P[i][2]+'</div></div><button class="btn sm'+(fol[i]?" alt":"")+'" data-w="'+i+'">'+(fol[i]?"Suivi":"Suivre")+'</button></div>'}).join("")+'</div><p class="mut" style="padding:0 6px">© 2026 BISO RDC · Charte · Confidentialité</p>'}
+var NAV=[["actualites","home","Actualités"],["discussions","chat","Discussions"],["communautes","users","Communautés"],["messages","mail","Messages"],["profil","user","Profil"]];
+var V=["actualites","discussions","communautes","messages","profil","notifications"],A=["accueil","inscription","connexion"];
+function route(){var h=location.hash.slice(1);if(V.indexOf(h)<0&&A.indexOf(h)<0)h="accueil";var au=A.indexOf(h)>-1;$("#auth").className=au?"on":"";$("#appw").style.display=au?"none":"block";A.forEach(function(a){$("#"+a).className="ap"+(a===h?" on":"")});V.forEach(function(v){$("#"+v).className="view"+(v===h?" on":"")});
+ $("#sd").innerHTML=NAV.map(function(n){return '<a href="#'+n[0]+'" class="'+(n[0]===h?"on":"")+'" aria-label="'+n[2]+'">'+ic(n[1])+'<span>'+n[2]+'</span>'+(n[0]==="messages"?'<i class="bd">2</i>':'')+'</a>'}).join("")+'<a class="btn pub" href="#actualites" data-p="1">Publier</a>';window.scrollTo(0,0)}
+addEventListener("hashchange",route);
+document.addEventListener("click",function(e){var t=e.target.closest("[data-k],[data-t],[data-l],[data-c],[data-s],[data-v],[data-f],[data-a],[data-d],[data-r],[data-j],[data-m],[data-w],[data-p]");if(!t)return;var d=t.dataset;
+ if(d.k){cat=d.k;feed()}else if(d.t){dc=d.t;discs()}
+ else if(d.l!==undefined){liked[d.l]=!liked[d.l];feed()}
+ else if(d.c!==undefined){open[d.c]=!open[d.c];feed()}
+ else if(d.s!==undefined)toast("Lien de la publication copié");
+ else if(d.v!==undefined){saved[d.v]=!saved[d.v];toast(saved[d.v]?"Publication enregistrée":"Retirée des enregistrements");feed()}
+ else if(d.f!==undefined)toast("Merci. Notre équipe de modération va examiner cette publication.");
+ else if(d.a!==undefined){var i=$("#ci"+d.a),v=i.value.trim();if(v){posts[d.a].m.push(["Corneille Poma",v]);feed()}}
+ else if(d.d!==undefined){dopen[d.d]=!dopen[d.d];discs()}
+ else if(d.r)toast("Réponse publiée");
+ else if(d.j){joined[d.j]=!joined[d.j];toast(joined[d.j]?"Bienvenue dans "+d.j:"Vous avez quitté "+d.j);comms()}
+ else if(d.m){cur=d.m;$("#mg").className="card msg chatting";chat()}
+ else if(d.w){fol[d.w]=!fol[d.w];rail()}
+ else if(d.p)setTimeout(function(){$("#np").focus()},50)});
+$("#bk").onclick=function(){$("#mg").className="card msg"};
+function send(){var v=$("#mi").value.trim();if(!v||!cur)return;cv[cur].push({me:v});$("#mi").value="";chat();msgs()}
+$("#ms").onclick=send;$("#mi").onkeydown=function(e){if(e.key==="Enter")send()};
+$("#pub").onclick=function(){var v=$("#np").value.trim();if(!v&&!att){toast("Écrivez quelque chose ou ajoutez une photo ou une vidéo");return}posts.unshift({u:-1,c:$("#nc").value,t:v,d:"à l’instant",l:0,m:[],md:att});att=null;showAtt();$("#np").value="";cat="Pour vous";feed();toast("Publié")};
+var att=null;
+function mediaHtml(m,c){c=c||"md";return m.v?'<video class="'+c+'" src="'+m.u+'" controls playsinline preload="metadata"></video>':'<img class="'+c+'" src="'+m.u+'" alt="Photo publiée">'}
+function showAtt(){$("#pvw").innerHTML=att?'<div class="pvw">'+mediaHtml(att,"pm")+'<button class="btn sm" id="rm" type="button">Retirer</button></div>':"";if(att)$("#rm").onclick=function(){att=null;showAtt()}}
+$("#ph").onclick=function(){$("#fi").click()};
+$("#fi").onchange=function(){var f=this.files[0];this.value="";if(!f)return;var v=f.type.indexOf("video/")===0,i=f.type.indexOf("image/")===0;if(!v&&!i){toast("Choisissez une photo ou une vidéo");return}if(f.size>(v?50:10)*1048576){toast(v?"Vidéo trop lourde : 50 Mo maximum":"Photo trop lourde : 10 Mo maximum");return}att={v:v,u:URL.createObjectURL(f)};showAtt()};
+$("#q").oninput=feed;
+$("#mr").onclick=function(){nt.forEach(function(n){n[2]=0});notifs()};
+$("#th").onclick=function(){var r=document.documentElement,d=r.dataset.theme?r.dataset.theme==="dark":matchMedia("(prefers-color-scheme:dark)").matches;r.dataset.theme=d?"light":"dark"};
+$("#go1").onclick=function(){var ok=$("#i1").value.trim()&&/\S+@\S+\.\S+/.test($("#i2").value)&&$("#i4").value.length>=6&&$("#i5").checked;$("#e1").textContent=ok?"":"Renseignez votre nom, un e-mail valide, un mot de passe de 6 caractères et acceptez la charte.";if(ok){toast("Bienvenue sur BISO RDC !");location.hash="actualites"}};
+$("#go2").onclick=function(){var ok=/\S+@\S+\.\S+/.test($("#c1").value)&&$("#c2").value;$("#e2").textContent=ok?"":"Saisissez votre e-mail et votre mot de passe.";if(ok)location.hash="actualites"};
+$("#i3").innerHTML=prov.map(function(p){return "<option>"+p[0]+"</option>"}).join("");
+$("#si").innerHTML=ic("search",18);$("#bi").innerHTML=ic("bell",20);$("#bk").innerHTML=ic("back",20);
+feed();discs();comms();msgs();notifs();rail();route();
+</script>
+<script>
+var live=!!(window.BISO_CONFIG&&window.supabase&&window.BISO_CONFIG.url&&!/VOTRE/.test(window.BISO_CONFIG.url+window.BISO_CONFIG.key));
+var AC=null,SON=true;try{SON=localStorage.getItem("biso_son")!=="0"}catch(e){}
+function ctx(){if(!AC){var K=window.AudioContext||window.webkitAudioContext;if(K)AC=new K()}if(AC&&AC.state==="suspended")AC.resume();return AC}
+function tone(f,t,d){var a=ctx();if(!a)return;var o=a.createOscillator(),g=a.createGain(),s=a.currentTime+t;o.type="sine";o.frequency.value=f;g.gain.setValueAtTime(0,s);g.gain.linearRampToValueAtTime(.18,s+.02);g.gain.exponentialRampToValueAtTime(.001,s+d);o.connect(g);g.connect(a.destination);o.start(s);o.stop(s+d+.05)}
+var SN={like:[[880,0,.2]],comment:[[660,0,.14],[880,.15,.22]],follow:[[523,0,.12],[659,.12,.12],[784,.24,.24]],message:[[988,0,.12],[1319,.14,.3]]};
+function beep(k){if(!SON)return;(SN[k]||SN.like).forEach(function(n){tone(n[0],n[1],n[2])});if(navigator.vibrate)navigator.vibrate(60)}
+["click","keydown","touchstart"].forEach(function(e){addEventListener(e,ctx,{once:true})});
+var _n=notifs;notifs=function(){_n();var c=nt.filter(function(x){return x[2]}).length;$("#nd").textContent=c>9?"9+":c||"";document.title=(c?"("+c+") ":"")+"BISO RDC – Le réseau social des Congolais"};
+function notify(k,t){nt.unshift([t,"à l’instant",1]);if(nt.length>30)nt.pop();notifs();toast("🔔 "+t);beep(k);
+ if(document.hidden&&window.Notification&&Notification.permission==="granted"){try{new Notification("BISO RDC",{body:t})}catch(e){}}}
+function sbtn(){$("#snd").textContent=SON?"🔊 Son activé":"🔇 Son désactivé"}
+$("#snd").onclick=function(){SON=!SON;try{localStorage.setItem("biso_son",SON?"1":"0")}catch(e){}sbtn();if(SON)beep("message")};sbtn();
+$("#al").onclick=function(){if(!window.Notification){toast("Non pris en charge par ce navigateur");return}Notification.requestPermission().then(function(p){toast(p==="granted"?"Alertes du navigateur activées":"Alertes refusées")})};
+notifs();
+if(!live){var EV=[["like","Jean-Marc Ilunga a aimé votre publication"],["comment","Aline Kabeya a commenté votre publication"],["message","Patrick Mutombo vous a envoyé un message"],["follow","Grâce Mbuyi vous suit maintenant"]];
+ function demo(){if(V.indexOf(location.hash.slice(1))<0)return;var e=EV[Math.floor(Math.random()*EV.length)];notify(e[0],e[1])}
+ setTimeout(demo,9000);setInterval(demo,30000)}
+function showMe(a,c){if(a!==undefined)document.querySelectorAll('a.av[href="#profil"],.cmp .av,#profil .av.l').forEach(function(e){var u=safe(a);e.style.backgroundImage=u?"url('"+u+"')":"";e.style.backgroundSize="cover";e.style.backgroundPosition="center";e.style.color=u?"transparent":""});
+ if(c!==undefined){var e=document.querySelector("#profil .cover"),u=safe(c);if(e){e.style.backgroundImage=u?"url('"+u+"')":"";e.style.backgroundSize="cover";e.style.backgroundPosition="center"}}}
+function ph(k,f){var u=URL.createObjectURL(f);if(k==="a"){window.MYA=u;showMe(u);feed()}else showMe(undefined,u);toast("Photo mise à jour (mode démo : non enregistrée)")}
+function pick(id,k){$("#"+id).onchange=function(){var f=this.files[0];this.value="";if(!f)return;if(f.type.indexOf("image/")!==0){toast("Choisissez une image");return}if(f.size>5242880){toast("Image trop lourde : 5 Mo maximum");return}ph(k,f)}}
+pick("pf","a");pick("cf","c");$("#bp").onclick=function(){$("#pf").click()};$("#bc").onclick=function(){$("#cf").click()};
+var HI=safe(IMG.hero);if(HI){var pn=document.querySelector(".pn");pn.style.backgroundImage="linear-gradient(160deg,rgba(6,48,107,.85),rgba(10,99,209,.45)),url('"+HI+"')";pn.style.backgroundSize="cover";pn.style.backgroundPosition="center"}
+</script>
+<script>
+(function(){
+var C=window.BISO_CONFIG||{};
+if(!window.supabase||!C.url||/VOTRE/.test(C.url+C.key))return; /* mode démo tant que les clés ne sont pas renseignées */
+var sb=supabase.createClient(C.url,C.key),me=null,started=false,cols=["#0a63d1","#c4531c","#6b3fa0","#0f8a5f","#b3263e","#177e9c"],pidx={},cid={};
+function ini(n){return n.split(" ").map(function(x){return x[0]}).slice(0,2).join("").toUpperCase()}
+function col(id){var s=0;for(var i=0;i<id.length;i++)s+=id.charCodeAt(i);return cols[s%6]}
+function ago(t){var m=Math.round((Date.now()-new Date(t))/6e4);return m<1?"à l’instant":m<60?"il y a "+m+" min":m<1440?"il y a "+Math.round(m/60)+" h":"il y a "+Math.round(m/1440)+" j"}
+function fail(e){if(e){toast("Erreur : "+(e.message||e));return true}}
+ME=function(){return [me.name,ini(me.name),me.province,col(me.id),0,me.av]};
+function pub(p){return p?safe(sb.storage.from("media").getPublicUrl(p).data.publicUrl):""}
+ph=async function(k,f){var ext=(f.name.split(".").pop()||"jpg").toLowerCase().replace(/[^a-z0-9]/g,"").slice(0,5)||"jpg",path=me.id+"/"+(k==="a"?"avatar":"cover")+"-"+Date.now()+"."+ext;
+ var u=await sb.storage.from("media").upload(path,f,{contentType:f.type});if(fail(u.error))return;
+ var r=await sb.from("profiles").update(k==="a"?{avatar_url:path}:{cover_url:path}).eq("id",me.id);if(fail(r.error))return;
+ await loadProfiles();if(k==="a")showMe(me.av);else showMe(undefined,me.cv);await loadPosts();feed();toast("Photo mise à jour")};
+function sub(){sb.removeAllChannels();var T={like:" a aimé votre publication",comment:" a commenté votre publication",follow:" vous suit maintenant",message:" vous a envoyé un message"};
+ sb.channel("n"+me.id).on("postgres_changes",{event:"INSERT",schema:"public",table:"notifications",filter:"user_id=eq."+me.id},function(p){var x=p.new,a=P.find(function(q){return q.id===x.actor_id});
+  notify(x.kind,(a?a[0]:"Un membre")+T[x.kind]);if(x.kind==="message")loadMsgs();else if(x.kind!=="follow")loadPosts().then(feed)}).subscribe()}
+SUG=function(){return P.map(function(_,i){return i}).slice(0,3)};
+async function loadProfiles(){var r=await sb.from("profiles").select("id,full_name,province,verified,bio,avatar_url,cover_url").limit(300);if(fail(r.error))return;P.length=0;pidx={};
+ r.data.forEach(function(p){if(p.id===me.id){me.name=p.full_name;me.province=p.province;me.bio=p.bio;me.av=pub(p.avatar_url);me.cv=pub(p.cover_url);return}pidx[p.id]=P.length;var a=[p.full_name,ini(p.full_name),p.province,col(p.id),p.verified?1:0,pub(p.avatar_url)];a.id=p.id;P.push(a)})}
+async function loadPosts(){var r=await sb.from("posts").select("id,category,body,media_path,media_type,created_at,author_id,comments(body,profiles(full_name)),likes(user_id)").eq("status","published").order("created_at",{ascending:false}).limit(50);if(fail(r.error))return;
+ var rows=r.data.filter(function(p){return p.author_id===me.id||pidx[p.author_id]!==undefined});posts.length=0;liked={};
+ rows.forEach(function(p,j){var mine=p.likes.some(function(l){return l.user_id===me.id});if(mine)liked[j]=1;
+  var mu=p.media_path?sb.storage.from("media").getPublicUrl(p.media_path).data.publicUrl.replace(/"/g,"%22"):null;
+  posts.push({id:p.id,u:p.author_id===me.id?-1:pidx[p.author_id],c:p.category,t:p.body,d:ago(p.created_at),l:p.likes.length-(mine?1:0),m:p.comments.map(function(c){return [c.profiles?c.profiles.full_name:"Membre",c.body]}),md:mu?{v:p.media_type==="video",u:mu}:null})})}
+async function loadComms(){var a=await sb.from("communities").select("id,name,community_members(count)").order("id"),b=await sb.from("community_members").select("community_id").eq("user_id",me.id);if(fail(a.error))return;
+ var old={},mem={};prov.forEach(function(p){old[p[0]]=p});(b.data||[]).forEach(function(x){mem[x.community_id]=1});prov.length=0;joined={};cid={};
+ a.data.forEach(function(c){var o=old[c.name]||[c.name,"📍","#0a63d1"];prov.push([c.name,o[1],o[2],c.community_members[0].count]);cid[c.name]=c.id;if(mem[c.id])joined[c.name]=1})}
+async function loadMsgs(){var r=await sb.from("messages").select("sender_id,receiver_id,body").or("sender_id.eq."+me.id+",receiver_id.eq."+me.id).order("created_at");if(fail(r.error))return;
+ var by={},n={};P.forEach(function(p){by[p.id]=p});P.slice(0,40).forEach(function(p){n[p[0]]=[]});
+ (r.data||[]).forEach(function(m){var o=by[m.sender_id===me.id?m.receiver_id:m.sender_id];if(o)(n[o[0]]=n[o[0]]||[]).push(m.sender_id===me.id?{me:m.body}:m.body)});
+ cv={};Object.keys(n).sort(function(a,b){return n[b].length-n[a].length}).forEach(function(k){cv[k]=n[k]});msgs();if(cur&&cv[cur])chat()}
+async function loadNotifs(){var r=await sb.from("notifications").select("actor_id,kind,is_read,created_at").eq("user_id",me.id).order("created_at",{ascending:false}).limit(30);if(fail(r.error))return;
+ var T={like:" a aimé votre publication",comment:" a commenté votre publication",follow:" vous suit maintenant",message:" vous a envoyé un message"},by={};P.forEach(function(p){by[p.id]=p});
+ nt.length=0;r.data.forEach(function(x){nt.push([(by[x.actor_id]?by[x.actor_id][0]:"Un membre")+T[x.kind],ago(x.created_at),x.is_read?0:1])});notifs()}
+async function loadFol(){var a=await sb.from("follows").select("followed_id").eq("follower_id",me.id),b=await sb.from("follows").select("*",{count:"exact",head:true}).eq("followed_id",me.id);
+ fol={};(a.data||[]).forEach(function(f){if(pidx[f.followed_id]!==undefined)fol[pidx[f.followed_id]]=1});$("#fg").textContent=(a.data||[]).length;$("#fr").textContent=b.count||0}
+async function boot(u){var m=u.user_metadata||{};me={id:u.id,name:m.full_name||"Membre",province:m.province||""};await loadProfiles();
+ document.querySelectorAll(".av").forEach(function(a){if(a.textContent==="CP")a.textContent=ini(me.name)});showMe(me.av,me.cv);
+ $("#np").placeholder="Mbote "+me.name.split(" ")[0]+" ! Partagez une idée, une actualité, une opportunité…";
+ $("#profil h2").textContent=me.name;$("#profil .mut").textContent="Membre · "+me.province;$("#profil p").textContent=me.bio||"Bienvenue sur BISO RDC.";
+ await Promise.all([loadPosts(),loadComms(),loadMsgs(),loadNotifs(),loadFol()]);feed();comms();rail();sub()}
+function start(s){if(started)return;started=true;setTimeout(async function(){await boot(s.user);var h=location.hash.slice(1);if(V.indexOf(h)<0)location.hash="actualites";else route()},0)}
+sb.auth.getSession().then(function(r){if(r.data.session)start(r.data.session);else if(V.indexOf(location.hash.slice(1))>-1)location.hash="accueil"});
+sb.auth.onAuthStateChange(function(ev,s){if(ev==="SIGNED_IN"&&s)start(s);if(ev==="SIGNED_OUT"){started=false;me=null;location.hash="accueil"}});
+addEventListener("hashchange",function(){var h=location.hash.slice(1);if(!me){if(V.indexOf(h)>-1)location.hash="accueil";return}
+ if(h==="messages")loadMsgs();else if(h==="notifications")loadNotifs();else if(h==="actualites")loadPosts().then(feed)});
+setInterval(function(){if(me&&location.hash==="#messages")loadMsgs()},8000);
+document.addEventListener("click",function(e){if(e.target.closest('#profil a[href="#accueil"]'))sb.auth.signOut()});
+/* écritures en base : phase de capture, donc avant la mise à jour locale (l’état lu est l’état précédent) */
+document.addEventListener("click",async function(e){if(!me)return;var t=e.target.closest("[data-l],[data-f],[data-a],[data-j],[data-w]");if(!t)return;var d=t.dataset,r;
+ if(d.l!==undefined){var p=posts[d.l];r=liked[d.l]?await sb.from("likes").delete().match({post_id:p.id,user_id:me.id}):await sb.from("likes").insert({post_id:p.id,user_id:me.id})}
+ else if(d.f!==undefined)r=await sb.from("reports").insert({post_id:posts[d.f].id,reporter_id:me.id});
+ else if(d.a!==undefined){var v=($("#ci"+d.a)||{}).value;if(v&&v.trim())r=await sb.from("comments").insert({post_id:posts[d.a].id,author_id:me.id,body:v.trim().slice(0,1000)})}
+ else if(d.j)r=joined[d.j]?await sb.from("community_members").delete().match({community_id:cid[d.j],user_id:me.id}):await sb.from("community_members").insert({community_id:cid[d.j],user_id:me.id});
+ else if(d.w!==undefined&&P[d.w])r=fol[d.w]?await sb.from("follows").delete().match({follower_id:me.id,followed_id:P[d.w].id}):await sb.from("follows").insert({follower_id:me.id,followed_id:P[d.w].id});
+ if(r&&r.error&&r.error.code!=="23505")fail(r.error)},true);
+$("#go1").onclick=async function(){var n=$("#i1").value.trim(),e=$("#i2").value.trim(),p=$("#i4").value;
+ if(!n||!/\S+@\S+\.\S+/.test(e)||p.length<6||!$("#i5").checked){$("#e1").textContent="Renseignez votre nom, un e-mail valide, un mot de passe de 6 caractères et acceptez la charte.";return}
+ $("#e1").textContent="";this.disabled=true;var r=await sb.auth.signUp({email:e,password:p,options:{data:{full_name:n,province:$("#i3").value}}});this.disabled=false;
+ if(r.error){$("#e1").textContent=r.error.message;return}if(!r.data.session){toast("Compte créé. Confirmez votre e-mail, puis connectez-vous.");location.hash="connexion"}};
+$("#go2").onclick=async function(){var r=await sb.auth.signInWithPassword({email:$("#c1").value.trim(),password:$("#c2").value});$("#e2").textContent=r.error?"E-mail ou mot de passe incorrect.":""};
+$("#fi").onchange=function(){var f=this.files[0];this.value="";if(!f)return;var v=f.type.indexOf("video/")===0,i=f.type.indexOf("image/")===0;if(!v&&!i){toast("Choisissez une photo ou une vidéo");return}
+ if(f.size>(v?50:10)*1048576){toast(v?"Vidéo trop lourde : 50 Mo maximum":"Photo trop lourde : 10 Mo maximum");return}att={v:v,u:URL.createObjectURL(f),f:f};showAtt()};
+$("#pub").onclick=async function(){var v=$("#np").value.trim();if(!v&&!att){toast("Écrivez quelque chose ou ajoutez une photo ou une vidéo");return}var b=this,path=null,type=null;b.disabled=true;
+ if(att){var f=att.f;type=att.v?"video":"image";path=me.id+"/"+Date.now()+"."+((f.name.split(".").pop()||"bin").toLowerCase().replace(/[^a-z0-9]/g,"").slice(0,5)||"bin");
+  var u=await sb.storage.from("media").upload(path,f,{contentType:f.type});if(u.error){b.disabled=false;fail(u.error);return}}
+ var r=await sb.from("posts").insert({author_id:me.id,category:$("#nc").value,body:v,media_path:path,media_type:type});b.disabled=false;if(fail(r.error))return;
+ att=null;showAtt();$("#np").value="";cat="Pour vous";await loadPosts();feed();toast("Publié")};
+async function send2(){var v=$("#mi").value.trim();if(!v||!cur)return;var o=P.find(function(p){return p[0]===cur});if(!o)return;
+ var r=await sb.from("messages").insert({sender_id:me.id,receiver_id:o.id,body:v});if(fail(r.error))return;$("#mi").value="";cv[cur].push({me:v});chat();msgs()}
+$("#ms").onclick=send2;$("#mi").onkeydown=function(e){if(e.key==="Enter")send2()};
+$("#mr").onclick=async function(){await sb.from("notifications").update({is_read:true}).eq("user_id",me.id);loadNotifs()};
+})();
+</script>
+</body>
+</html>
